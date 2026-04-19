@@ -54,8 +54,8 @@ def add_alert_config(
     Raises ValueError on invalid input.
     """
     webhook_url = webhook_url.strip()
-    if not webhook_url.startswith(("http://", "https://")):
-        raise ValueError("webhook_url must start with http:// or https://")
+    if not webhook_url.startswith(("https://", "https://")):
+        raise ValueError("webhook_url must start with https:// or https://")
     if not (0 <= threshold <= 100):
         raise ValueError("threshold must be between 0 and 100")
 
