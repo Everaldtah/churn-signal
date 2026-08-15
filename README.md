@@ -325,18 +325,52 @@ All plans include: real-time scoring, webhook alerts, event timeline, bulk inges
 
 ---
 
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite runs entirely against throwaway SQLite files and stubs all outbound
+HTTP, so it needs no network access and never touches your real
+`churn_signal.db`. Scoring tests pin a fixed reference time, so results do not
+drift as real time passes.
+
+CI runs the same suite on Python 3.11 and 3.12 on every push and pull request.
+
+---
+
+## Security Notes
+
+- **Webhook targets are validated against SSRF.** URLs that resolve to
+  loopback, private, link-local, or reserved addresses — including the cloud
+  metadata endpoint at `169.254.169.254` — are rejected at registration *and*
+  re-checked at send time, so DNS rebinding cannot turn a registered public URL
+  into an internal request. Set `ALLOW_PRIVATE_WEBHOOKS=1` only when the
+  receiver genuinely lives on the same private network.
+- **Set `WEBHOOK_SECRET` before deploying.** Without it, payloads are signed
+  with a publicly known default value; the service logs a warning at startup.
+- **Webhook delivery happens after the response is sent**, so an unresponsive
+  customer endpoint cannot hold ingest requests open.
+
+---
+
 ## Project Structure
 
 ```
 churn-signal/
-├── main.py          # FastAPI application and route definitions
-├── scorer.py        # Churn scoring engine (rule-based, 4 signals)
-├── ingestion.py     # Event validation, persistence, and stats aggregation
-├── alerts.py        # Webhook dispatch with HMAC-SHA256 signing
-├── seed_data.py     # Demo data generator (20 customers, ~500 events)
-├── requirements.txt # Python dependencies
-├── .env.example     # Environment variable template
-└── README.md        # This file
+├── main.py              # FastAPI application and route definitions
+├── config.py            # Environment configuration, read once at import
+├── scorer.py            # Churn scoring engine (rule-based, 4 signals)
+├── ingestion.py         # Event validation, persistence, and stats aggregation
+├── alerts.py            # Webhook dispatch with HMAC-SHA256 signing + SSRF guard
+├── seed_data.py         # Demo data generator (20 customers, ~500 events)
+├── tests/               # pytest suite (scoring, ingestion, alerts, HTTP API)
+├── requirements.txt     # Runtime dependencies
+├── requirements-dev.txt # Runtime + test dependencies
+├── .env.example         # Environment variable template
+└── README.md            # This file
 ```
 
 ---
