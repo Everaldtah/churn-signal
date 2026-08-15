@@ -12,24 +12,20 @@ GET  /customers/{customer_id}/timeline
 POST /alerts/configure
 """
 
-import os
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from pydantic import BaseModel, field_validator
 
-load_dotenv()
-
-DB_PATH: str = os.getenv("DATABASE_URL", "churn_signal.db")
-# Strip the SQLAlchemy-style prefix if someone copied from .env.example verbatim
-if DB_PATH.startswith("sqlite:///"):
-    DB_PATH = DB_PATH.replace("sqlite:///", "").lstrip("./")
-if not DB_PATH:
-    DB_PATH = "churn_signal.db"
-
+from alerts import (
+    add_alert_config,
+    dispatch_alert,
+    list_alert_configs,
+    select_matching_configs,
+)
+from config import DB_PATH, DEFAULT_ALERT_THRESHOLD, warn_on_insecure_config
 from ingestion import (
     UsageEvent,
     get_event_timeline,
@@ -39,7 +35,8 @@ from ingestion import (
     list_all_customer_ids,
 )
 from scorer import compute_score, get_at_risk_customers
-from alerts import add_alert_config, fire_alerts_for_score, list_alert_configs
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +45,7 @@ from alerts import add_alert_config, fire_alerts_for_score, list_alert_configs
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    warn_on_insecure_config()
     init_db(DB_PATH)
     yield
 
@@ -90,54 +88,66 @@ def health():
     return {"status": "ok", "service": "churn-signal"}
 
 
+def _queue_alerts(
+    customer_id: str,
+    background: BackgroundTasks,
+) -> int:
+    """
+    Score *customer_id* and schedule a webhook POST for every config it crosses.
+
+    Returns how many webhooks were queued. Dispatch happens after the response
+    is sent: a single unresponsive receiver used to hold the ingest request open
+    for the full webhook timeout, which is how a slow customer endpoint turns
+    into an ingest outage.
+    """
+    try:
+        score_result = compute_score(customer_id, db_path=DB_PATH)
+    except ValueError:
+        # Customer may not have enough data to score yet; nothing to alert on.
+        return 0
+
+    configs = select_matching_configs(score_result, db_path=DB_PATH)
+    for config in configs:
+        background.add_task(dispatch_alert, score_result, config, DB_PATH)
+    return len(configs)
+
+
 @app.post("/events", status_code=201, tags=["Events"])
-def post_event(event: UsageEvent):
+def post_event(event: UsageEvent, background: BackgroundTasks):
     """
     Ingest a single usage event.
 
     The event is persisted to SQLite and the customer_stats aggregate table is
     updated immediately.  If the updated score crosses any active alert
-    threshold, webhooks are fired synchronously.
+    threshold, webhooks are queued and delivered after this response is sent.
     """
     event_id = ingest_event(event, db_path=DB_PATH)
-
-    # Score the customer after ingestion and fire any triggered alerts
-    alert_results: List[Dict[str, Any]] = []
-    try:
-        score_result = compute_score(event.customer_id, db_path=DB_PATH)
-        alert_results = fire_alerts_for_score(score_result, db_path=DB_PATH)
-    except ValueError:
-        pass  # Customer may not have enough data yet; that's fine.
+    alerts_queued = _queue_alerts(event.customer_id, background)
 
     return {
         "event_id": event_id,
         "customer_id": event.customer_id,
-        "alerts_fired": len(alert_results),
-        "alert_results": alert_results,
+        "alerts_queued": alerts_queued,
     }
 
 
 @app.post("/events/batch", status_code=201, tags=["Events"])
-def post_events_batch(events: List[UsageEvent]):
+def post_events_batch(events: List[UsageEvent], background: BackgroundTasks):
     """
     Bulk ingest a list of usage events in a single SQLite transaction.
 
-    Webhooks are fired once per affected customer whose score crosses a
-    threshold after the batch is committed.
+    Webhooks are queued once per affected customer whose score crosses a
+    threshold, and delivered after this response is sent.
     """
     summary = ingest_events_batch(events, db_path=DB_PATH)
 
-    all_alert_results: Dict[str, List[Dict[str, Any]]] = {}
+    queued: Dict[str, int] = {}
     for customer_id in summary.get("customers_updated", []):
-        try:
-            score_result = compute_score(customer_id, db_path=DB_PATH)
-            fired = fire_alerts_for_score(score_result, db_path=DB_PATH)
-            if fired:
-                all_alert_results[customer_id] = fired
-        except ValueError:
-            continue
+        count = _queue_alerts(customer_id, background)
+        if count:
+            queued[customer_id] = count
 
-    summary["alert_results"] = all_alert_results
+    summary["alerts_queued"] = queued
     return summary
 
 
@@ -212,8 +222,9 @@ def configure_alert(req: AlertConfigRequest):
     When any customer's score reaches or exceeds *threshold* (default 70),
     churn-signal will POST a signed JSON payload to *webhook_url*.
     """
-    default_threshold = float(os.getenv("DEFAULT_ALERT_THRESHOLD", "70"))
-    threshold = req.threshold if req.threshold is not None else default_threshold
+    threshold = (
+        req.threshold if req.threshold is not None else DEFAULT_ALERT_THRESHOLD
+    )
 
     try:
         config_id = add_alert_config(

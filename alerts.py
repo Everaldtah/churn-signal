@@ -22,21 +22,82 @@ HMAC-SHA256 hex digest of the JSON body, signed with the per-config secret
 
 import hashlib
 import hmac
+import ipaddress
 import json
-import os
+import socket
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
-from dotenv import load_dotenv
 
+from config import (
+    ALLOW_PRIVATE_WEBHOOKS,
+    DB_PATH,
+    DEFAULT_ALERT_THRESHOLD,
+    WEBHOOK_SECRET,
+    WEBHOOK_TIMEOUT,
+)
 from ingestion import get_connection
 
-load_dotenv()
+DEFAULT_SECRET = WEBHOOK_SECRET
+DEFAULT_THRESHOLD = DEFAULT_ALERT_THRESHOLD
 
-DEFAULT_SECRET = os.getenv("WEBHOOK_SECRET", "insecure_default_secret")
-DEFAULT_THRESHOLD = float(os.getenv("DEFAULT_ALERT_THRESHOLD", "70"))
+
+# ---------------------------------------------------------------------------
+# Webhook target validation (SSRF guard)
+# ---------------------------------------------------------------------------
+
+class UnsafeWebhookURL(ValueError):
+    """Raised when a webhook target resolves somewhere we refuse to POST to."""
+
+
+def _resolved_addresses(hostname: str) -> List[ipaddress._BaseAddress]:
+    """Every IP *hostname* currently resolves to, as ipaddress objects."""
+    infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    return [ipaddress.ip_address(info[4][0]) for info in infos]
+
+
+def assert_safe_webhook_url(url: str) -> None:
+    """
+    Reject webhook targets that point back into infrastructure.
+
+    Without this the API happily POSTs a signed payload to anything a caller
+    registers, including 127.0.0.1 and the cloud metadata service at
+    169.254.169.254 — a classic SSRF pivot. Set ALLOW_PRIVATE_WEBHOOKS=1 when
+    the receiver genuinely lives on the same private network.
+    """
+    if ALLOW_PRIVATE_WEBHOOKS:
+        return
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeWebhookURL("webhook_url must start with http:// or https://")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise UnsafeWebhookURL("webhook_url must include a hostname")
+
+    try:
+        addresses = _resolved_addresses(hostname)
+    except socket.gaierror as exc:
+        raise UnsafeWebhookURL(f"webhook_url host '{hostname}' does not resolve: {exc}")
+
+    for addr in addresses:
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            raise UnsafeWebhookURL(
+                f"webhook_url host '{hostname}' resolves to non-public address "
+                f"{addr}; set ALLOW_PRIVATE_WEBHOOKS=1 to permit this"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -47,20 +108,18 @@ def add_alert_config(
     webhook_url: str,
     threshold: float = DEFAULT_THRESHOLD,
     secret: Optional[str] = None,
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
 ) -> int:
     """
     Persist a new alert configuration and return its id.
     Raises ValueError on invalid input.
     """
     webhook_url = webhook_url.strip()
-    if not webhook_url.startswith(("http://", "https://")):
-        raise ValueError("webhook_url must start with http:// or https://")
     if not (0 <= threshold <= 100):
         raise ValueError("threshold must be between 0 and 100")
+    assert_safe_webhook_url(webhook_url)
 
-    conn = get_connection(db_path)
-    with conn:
+    with closing(get_connection(db_path)) as conn, conn:
         cur = conn.execute(
             """
             INSERT INTO alert_configs (webhook_url, threshold, secret, active, created_at)
@@ -69,25 +128,20 @@ def add_alert_config(
             (webhook_url, threshold, secret or "", datetime.now(timezone.utc).isoformat()),
         )
         config_id = cur.lastrowid
-    conn.close()
     return config_id
 
 
-def list_alert_configs(db_path: str = "churn_signal.db") -> List[Dict[str, Any]]:
-    conn = get_connection(db_path)
-    rows = conn.execute(
-        "SELECT id, webhook_url, threshold, active, created_at FROM alert_configs"
-    ).fetchall()
-    conn.close()
+def list_alert_configs(db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+    with closing(get_connection(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT id, webhook_url, threshold, active, created_at FROM alert_configs"
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_active_configs(db_path: str = "churn_signal.db") -> List[sqlite3.Row]:
-    conn = get_connection(db_path)
-    rows = conn.execute(
-        "SELECT * FROM alert_configs WHERE active = 1"
-    ).fetchall()
-    conn.close()
+def get_active_configs(db_path: str = DB_PATH) -> List[sqlite3.Row]:
+    with closing(get_connection(db_path)) as conn:
+        rows = conn.execute("SELECT * FROM alert_configs WHERE active = 1").fetchall()
     return rows
 
 
@@ -111,8 +165,7 @@ def _record_attempt(
     response_body: str,
     db_path: str,
 ) -> None:
-    conn = get_connection(db_path)
-    with conn:
+    with closing(get_connection(db_path)) as conn, conn:
         conn.execute(
             """
             INSERT INTO alert_history
@@ -128,13 +181,12 @@ def _record_attempt(
                 response_body[:2000],
             ),
         )
-    conn.close()
 
 
 def dispatch_alert(
     score_result: Dict[str, Any],
     config: sqlite3.Row,
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
 ) -> Dict[str, Any]:
     """
     Send a single webhook POST for *score_result* using *config*.
@@ -161,7 +213,10 @@ def dispatch_alert(
     }
 
     try:
-        with httpx.Client(timeout=10.0) as client:
+        # Re-checked at send time, not just at registration: DNS answers can
+        # change between the two, which is how rebinding attacks get through.
+        assert_safe_webhook_url(config["webhook_url"])
+        with httpx.Client(timeout=WEBHOOK_TIMEOUT) as client:
             response = client.post(
                 config["webhook_url"],
                 content=body,
@@ -198,7 +253,7 @@ def dispatch_alert(
 
 def fire_alerts_for_score(
     score_result: Dict[str, Any],
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
 ) -> List[Dict[str, Any]]:
     """
     Check every active alert config; if the customer's score crosses that
@@ -206,11 +261,26 @@ def fire_alerts_for_score(
 
     Returns a list of dispatch result dicts (one per matching config).
     """
-    configs = get_active_configs(db_path)
     results: List[Dict[str, Any]] = []
-    for config in configs:
-        if score_result["score"] >= config["threshold"]:
-            result = dispatch_alert(score_result, config, db_path)
-            result["webhook_url"] = config["webhook_url"]
-            results.append(result)
+    for config in select_matching_configs(score_result, db_path):
+        result = dispatch_alert(score_result, config, db_path)
+        result["webhook_url"] = config["webhook_url"]
+        results.append(result)
     return results
+
+
+def select_matching_configs(
+    score_result: Dict[str, Any],
+    db_path: str = DB_PATH,
+) -> List[sqlite3.Row]:
+    """
+    Active configs whose threshold this score crosses.
+
+    Split out from fire_alerts_for_score so a caller can learn how many alerts
+    a score triggers without paying for the outbound HTTP first.
+    """
+    return [
+        config
+        for config in get_active_configs(db_path)
+        if score_result["score"] >= config["threshold"]
+    ]

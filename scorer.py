@@ -26,9 +26,11 @@ The function returns a dict:
 """
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from config import DB_PATH
 from ingestion import get_connection
 
 # ---------------------------------------------------------------------------
@@ -168,19 +170,32 @@ def _score_support(support_tickets: int) -> tuple[int, float]:
 
 def compute_score(
     customer_id: str,
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
     reference_time: Optional[datetime] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Dict[str, Any]:
     """
     Compute the churn risk score for *customer_id*.
 
     If *reference_time* is given it is used as "now" (useful for testing).
+    Pass *conn* to score several customers over one open connection; when it is
+    omitted a connection is opened and closed for this call alone.
     Returns the full scoring dict described in the module docstring.
     Raises ValueError if the customer is not found.
     """
-    now = reference_time or datetime.now(timezone.utc)
+    if conn is not None:
+        return _compute_score(customer_id, conn, reference_time)
+    with closing(get_connection(db_path)) as owned_conn:
+        return _compute_score(customer_id, owned_conn, reference_time)
 
-    conn = get_connection(db_path)
+
+def _compute_score(
+    customer_id: str,
+    conn: sqlite3.Connection,
+    reference_time: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Score one customer over an already-open connection."""
+    now = reference_time or datetime.now(timezone.utc)
 
     stats_row = conn.execute(
         """
@@ -192,7 +207,6 @@ def compute_score(
     ).fetchone()
 
     if stats_row is None:
-        conn.close()
         raise ValueError(f"Customer '{customer_id}' not found in customer_stats")
 
     # --- individual sub-scores ---
@@ -200,8 +214,6 @@ def compute_score(
     trend_val, trend_sub = _score_trend(customer_id, conn, now)
     breadth_val, breadth_sub = _score_breadth(stats_row["distinct_features"] or 0)
     tickets_val, tickets_sub = _score_support(stats_row["support_tickets"] or 0)
-
-    conn.close()
 
     # --- weighted composite ---
     score = (
@@ -260,24 +272,26 @@ def compute_score(
 
 def get_at_risk_customers(
     threshold: float = 70.0,
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
+    reference_time: Optional[datetime] = None,
 ) -> list[Dict[str, Any]]:
     """
     Score every known customer and return those above *threshold*, sorted
     by descending score.  Customers that cannot be scored are skipped.
-    """
-    conn = get_connection(db_path)
-    rows = conn.execute("SELECT customer_id FROM customer_stats").fetchall()
-    conn.close()
 
+    The whole sweep runs over a single connection — scoring each customer on
+    its own connection made this O(n) connections against the same file.
+    """
     results: list[Dict[str, Any]] = []
-    for row in rows:
-        try:
-            result = compute_score(row["customer_id"], db_path=db_path)
+    with closing(get_connection(db_path)) as conn:
+        rows = conn.execute("SELECT customer_id FROM customer_stats").fetchall()
+        for row in rows:
+            try:
+                result = _compute_score(row["customer_id"], conn, reference_time)
+            except ValueError:
+                continue
             if result["score"] >= threshold:
                 results.append(result)
-        except ValueError:
-            continue
 
     results.sort(key=lambda r: r["score"], reverse=True)
     return results

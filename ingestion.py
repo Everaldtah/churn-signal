@@ -8,10 +8,19 @@ quickly without scanning every raw event row.
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from pydantic import BaseModel, field_validator
+
+from config import DB_PATH
+
+# Event types that record account activity rather than product usage. They are
+# scored by their own signals (recency, support volume) and must not inflate the
+# feature-breadth count, or an account that only logs in and raises tickets
+# would look like it is using two product features.
+NON_FEATURE_EVENT_TYPES = ("login", "logout", "support_ticket")
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +63,7 @@ class UsageEvent(BaseModel):
 # DB helpers
 # ---------------------------------------------------------------------------
 
-def get_connection(db_path: str = "churn_signal.db") -> sqlite3.Connection:
+def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -62,10 +71,9 @@ def get_connection(db_path: str = "churn_signal.db") -> sqlite3.Connection:
     return conn
 
 
-def init_db(db_path: str = "churn_signal.db") -> None:
+def init_db(db_path: str = DB_PATH) -> None:
     """Create all tables if they do not yet exist."""
-    conn = get_connection(db_path)
-    with conn:
+    with closing(get_connection(db_path)) as conn, conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS events (
@@ -110,7 +118,6 @@ def init_db(db_path: str = "churn_signal.db") -> None:
             );
             """
         )
-    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -131,17 +138,16 @@ def _normalise_ts(ts: str) -> str:
     return dt.isoformat()
 
 
-def ingest_event(event: UsageEvent, db_path: str = "churn_signal.db") -> int:
+def ingest_event(event: UsageEvent, db_path: str = DB_PATH) -> int:
     """
     Persist a single validated event and refresh customer_stats.
 
     Returns the new row id of the inserted event.
     """
-    conn = get_connection(db_path)
     ts_utc = _normalise_ts(event.timestamp)
     metadata_json = json.dumps(event.metadata)
 
-    with conn:
+    with closing(get_connection(db_path)) as conn, conn:
         cur = conn.execute(
             "INSERT INTO events (customer_id, event_type, ts, metadata_json) "
             "VALUES (?, ?, ?, ?)",
@@ -150,24 +156,22 @@ def ingest_event(event: UsageEvent, db_path: str = "churn_signal.db") -> int:
         event_id = cur.lastrowid
         _refresh_customer_stats(conn, event.customer_id)
 
-    conn.close()
     return event_id
 
 
 def ingest_events_batch(
-    events: list[UsageEvent], db_path: str = "churn_signal.db"
+    events: list[UsageEvent], db_path: str = DB_PATH
 ) -> Dict[str, Any]:
     """
     Persist a list of events efficiently in a single transaction.
 
     Returns a summary dict with counts of accepted and rejected rows.
     """
-    conn = get_connection(db_path)
     inserted = 0
     errors: list[str] = []
     affected_customers: set[str] = set()
 
-    with conn:
+    with closing(get_connection(db_path)) as conn, conn:
         for ev in events:
             try:
                 ts_utc = _normalise_ts(ev.timestamp)
@@ -184,7 +188,6 @@ def ingest_events_batch(
         for cid in affected_customers:
             _refresh_customer_stats(conn, cid)
 
-    conn.close()
     return {
         "inserted": inserted,
         "failed": len(errors),
@@ -203,13 +206,15 @@ def _refresh_customer_stats(conn: sqlite3.Connection, customer_id: str) -> None:
 
     Called inside an active transaction so we do NOT call conn.commit().
     """
+    placeholders = ", ".join("?" for _ in NON_FEATURE_EVENT_TYPES)
     row = conn.execute(
-        """
+        f"""
         SELECT
-            MIN(ts)                                              AS first_seen,
+            MIN(ts)                                             AS first_seen,
             MAX(ts)                                             AS last_seen,
             COUNT(*)                                            AS total_events,
-            COUNT(DISTINCT event_type)                          AS distinct_features,
+            COUNT(DISTINCT CASE WHEN event_type NOT IN ({placeholders})
+                                THEN event_type ELSE NULL END)  AS distinct_features,
             SUM(CASE WHEN event_type = 'support_ticket' THEN 1 ELSE 0 END)
                                                                 AS support_tickets,
             MAX(CASE WHEN event_type = 'login' THEN ts ELSE NULL END)
@@ -217,7 +222,7 @@ def _refresh_customer_stats(conn: sqlite3.Connection, customer_id: str) -> None:
         FROM events
         WHERE customer_id = ?
         """,
-        (customer_id,),
+        (*NON_FEATURE_EVENT_TYPES, customer_id),
     ).fetchone()
 
     if row is None or row["first_seen"] is None:
@@ -258,22 +263,21 @@ def _refresh_customer_stats(conn: sqlite3.Connection, customer_id: str) -> None:
 
 def get_event_timeline(
     customer_id: str,
-    db_path: str = "churn_signal.db",
+    db_path: str = DB_PATH,
     limit: int = 200,
 ) -> list[Dict[str, Any]]:
     """Return up to `limit` most-recent events for a customer."""
-    conn = get_connection(db_path)
-    rows = conn.execute(
-        """
-        SELECT id, customer_id, event_type, ts, metadata_json
-        FROM events
-        WHERE customer_id = ?
-        ORDER BY ts DESC
-        LIMIT ?
-        """,
-        (customer_id, limit),
-    ).fetchall()
-    conn.close()
+    with closing(get_connection(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, customer_id, event_type, ts, metadata_json
+            FROM events
+            WHERE customer_id = ?
+            ORDER BY ts DESC
+            LIMIT ?
+            """,
+            (customer_id, limit),
+        ).fetchall()
     return [
         {
             "id": r["id"],
@@ -286,8 +290,7 @@ def get_event_timeline(
     ]
 
 
-def list_all_customer_ids(db_path: str = "churn_signal.db") -> list[str]:
-    conn = get_connection(db_path)
-    rows = conn.execute("SELECT customer_id FROM customer_stats").fetchall()
-    conn.close()
+def list_all_customer_ids(db_path: str = DB_PATH) -> list[str]:
+    with closing(get_connection(db_path)) as conn:
+        rows = conn.execute("SELECT customer_id FROM customer_stats").fetchall()
     return [r["customer_id"] for r in rows]
